@@ -1,12 +1,20 @@
 name: Publish
 
+# Builds the self-contained CLI tool (blob) for each platform, and attaches
+# the archives to a GitHub release.
+#
+# NOTE: for a "release" event GitHub runs the workflow file AS IT IS IN THE
+# TAGGED COMMIT, and checks out that commit. Releasing an old tag thus runs
+# the old workflow on the old code. Create releases from tags pointing to
+# commits including this workflow.
+
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attach assets to (e.g. v14.0.2)"
+        description: "Existing release tag to build and attach assets to (e.g. v.5.0.0)"
         required: true
 
 permissions:
@@ -14,32 +22,39 @@ permissions:
 
 jobs:
   release:
-    name: Release
+    name: Release (${{ matrix.target }})
     strategy:
+      # one failing platform must not cancel the others
+      fail-fast: false
       matrix:
-        kind: ["linux", "windows", "macOS", "macOS-arm", "windows-arm"]
         include:
-          - kind: linux
-            os: ubuntu-latest
+          - os: ubuntu-latest
             target: linux-x64
-          - kind: windows
-            os: windows-latest
+            archive: tar
+          - os: ubuntu-latest
+            target: linux-arm64
+            archive: tar
+          - os: windows-latest
             target: win-x64
-          - kind: macOS
-            os: macos-latest
-            target: osx-x64
-          - kind: macOS-arm
-            os: macos-latest
-            target: osx-arm64
-          - kind: windows-arm
-            os: windows-latest
+            archive: zip
+          - os: windows-latest
             target: win-arm64
+            archive: zip
+          - os: macos-latest
+            target: osx-x64
+            archive: tar
+          - os: macos-latest
+            target: osx-arm64
+            archive: tar
     runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0
+          # build the tagged code also when run manually
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup dotnet
         uses: actions/setup-dotnet@v5
@@ -62,32 +77,28 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          tag="${{ inputs.tag || github.ref_name }}"
-          release_name="$tag-${{ matrix.target }}"
+          set -euo pipefail
+          release_name="blob-$TAG-${{ matrix.target }}"
 
-          # Build everything
-          dotnet publish ./blob/blob.csproj --framework net11.0 --self-contained --runtime "${{ matrix.target }}" -c Release -o "$release_name"
+          # the target framework comes from Directory.Build.props: never
+          # hard-code it here, or it will get out of sync with the code
+          dotnet publish ./blob/blob.csproj -c Release \
+            --runtime "${{ matrix.target }}" --self-contained \
+            -o "$release_name"
 
-          # Make executable
-          if [ "${{ matrix.target }}" != "win-x64" ] && [ "${{ matrix.target }}" != "win-arm64" ]; then
-            chmod +x "$release_name/blob"
-          fi
-
-          # Pack files
-          if [ "${{ matrix.target }}" == "win-x64" ] || [ "${{ matrix.target }}" == "win-arm64" ]; then
-            # Pack to zip for Windows
+          if [ "${{ matrix.archive }}" == "zip" ]; then
             7z a -tzip "${release_name}.zip" "./${release_name}/*"
           else
+            chmod +x "$release_name/blob"
             tar czvf "${release_name}.tar.gz" "$release_name"
           fi
 
-          # Delete output directory
           rm -r "$release_name"
 
       - name: Publish
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ env.TAG }}
           files: |
             *.zip
             *.tar.gz
