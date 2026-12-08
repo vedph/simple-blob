@@ -6,36 +6,50 @@ using SimpleBlob.Sql;
 using System;
 using System.Collections.Generic;
 using System.Data;
-using System.Data.Common;
-using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace SimpleBlob.PgSql;
 
 /// <summary>
-/// Simple BLOB store for PostgreSql.
+/// Simple BLOB store for PostgreSql. This store is thread-safe: each
+/// operation uses its own pooled connection from the underlying data source.
 /// </summary>
 /// <seealso cref="SqlSimpleBlobStore" />
 public sealed class PgSqlSimpleBlobStore : SqlSimpleBlobStore, ISimpleBlobStore
 {
+    private const string SCHEMA_RESOURCE = "SimpleBlob.PgSql.Assets.Schema.pgsql";
+
+    private NpgsqlDataSource Source => (NpgsqlDataSource)DataSource;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="PgSqlSimpleBlobStore"/>
-    /// class.
+    /// class, creating and owning a data source for the specified connection
+    /// string.
     /// </summary>
     /// <param name="connString">The connection string.</param>
-    public PgSqlSimpleBlobStore(string connString) : base(connString)
+    /// <exception cref="ArgumentNullException">connString</exception>
+    public PgSqlSimpleBlobStore(string connString)
+        : base(NpgsqlDataSource.Create(connString
+            ?? throw new ArgumentNullException(nameof(connString))), true)
     {
     }
 
     /// <summary>
-    /// Gets a new connection object.
+    /// Initializes a new instance of the <see cref="PgSqlSimpleBlobStore"/>
+    /// class using the specified data source, which is not owned by this
+    /// store (e.g. a data source registered as a service).
     /// </summary>
-    /// <param name="connString">The connection string.</param>
-    /// <returns>The connection.</returns>
-    protected override IDbConnection GetConnection(string connString)
-        => new NpgsqlConnection(connString);
+    /// <param name="dataSource">The data source.</param>
+    /// <exception cref="ArgumentNullException">dataSource</exception>
+    public PgSqlSimpleBlobStore(NpgsqlDataSource dataSource)
+        : base(dataSource, false)
+    {
+    }
 
     /// <summary>
     /// Gets the code for the store schema.
@@ -49,44 +63,76 @@ public sealed class PgSqlSimpleBlobStore : SqlSimpleBlobStore, ISimpleBlobStore
     /// <returns>SQL code.</returns>
     public static string GetDDL()
     {
-        using StreamReader reader = new(
-            Assembly.GetExecutingAssembly()
-            .GetManifestResourceStream("SimpleBlob.PgSql.Assets.Schema.pgsql"),
-            Encoding.UTF8);
+        using Stream stream = Assembly.GetExecutingAssembly()
+            .GetManifestResourceStream(SCHEMA_RESOURCE)
+            ?? throw new InvalidOperationException(
+                "Embedded resource not found: " + SCHEMA_RESOURCE);
+        using StreamReader reader = new(stream, Encoding.UTF8);
         return reader.ReadToEnd();
+    }
+
+    private static DateTime UtcNow() =>
+        // PostgreSQL timestamps have microsecond precision
+        new(DateTime.UtcNow.Ticks / 10 * 10, DateTimeKind.Utc);
+
+    private static bool IsForeignKeyViolation(PostgresException ex) =>
+        ex.SqlState == PostgresErrorCodes.ForeignKeyViolation;
+
+    /// <summary>
+    /// Checks whether the store is reachable.
+    /// </summary>
+    /// <param name="cancel">The cancellation token.</param>
+    /// <returns>True if reachable.</returns>
+    public async Task<bool> PingAsync(CancellationToken cancel = default)
+    {
+        try
+        {
+            await using NpgsqlCommand cmd = Source.CreateCommand("SELECT 1;");
+            return await cmd.ExecuteScalarAsync(cancel) is not null;
+        }
+        catch (Exception ex) when (ex is NpgsqlException or TimeoutException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
     /// Gets the specified page of items.
     /// </summary>
     /// <param name="filter">The filter.</param>
+    /// <param name="cancel">The cancellation token.</param>
     /// <returns>The page.</returns>
     /// <exception cref="ArgumentNullException">filter</exception>
-    public DataPage<BlobItem> GetItems(BlobItemFilter filter)
+    public async Task<DataPage<BlobItem>> GetItemsAsync(BlobItemFilter filter,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(filter);
 
-        IDbCommand cmd = Connection.CreateCommand();
-        var dataAndTot = ItemPageQueryBuilder.Build(filter, cmd);
-        cmd.CommandText = dataAndTot.Item2;
-        object r = cmd.ExecuteScalar();
-        int total;
-        if (r == null || (total = Convert.ToInt32(r)) == 0)
+        await using NpgsqlConnection connection =
+            await Source.OpenConnectionAsync(cancel);
+        await using NpgsqlCommand cmd = connection.CreateCommand();
+        ItemPageQuery query = ItemPageQueryBuilder.Build(filter, cmd);
+
+        // total
+        cmd.CommandText = query.Count;
+        int total = Convert.ToInt32(await cmd.ExecuteScalarAsync(cancel));
+        if (total == 0)
         {
             return new DataPage<BlobItem>(filter.PageNumber,
-                filter.PageSize, 0, Array.Empty<BlobItem>());
+                filter.PageSize, 0, []);
         }
 
-        cmd.CommandText = dataAndTot.Item1;
-        using var reader = cmd.ExecuteReader();
-        List<BlobItem> items = new();
-        while (reader.Read())
+        // page
+        cmd.CommandText = query.Data;
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(cancel);
+        List<BlobItem> items = [];
+        while (await reader.ReadAsync(cancel))
         {
             items.Add(new BlobItem
             {
-                Id = reader.GetString(reader.GetOrdinal("id")),
-                UserId = reader.GetString(reader.GetOrdinal("user_id")),
-                DateModified = reader.GetDateTime(reader.GetOrdinal("date_modified"))
+                Id = reader.GetString(0),
+                UserId = reader.GetString(1),
+                DateModified = reader.GetDateTime(2)
             });
         }
         return new DataPage<BlobItem>(filter.PageNumber, filter.PageSize,
@@ -94,163 +140,207 @@ public sealed class PgSqlSimpleBlobStore : SqlSimpleBlobStore, ISimpleBlobStore
     }
 
     /// <summary>
-    /// Adds or updates the specified item.
+    /// Adds or updates the specified item. Its last modified date is set
+    /// to the current UTC date and time.
     /// </summary>
     /// <param name="item">The item.</param>
-    /// <exception cref="ArgumentNullException">item or userId</exception>
-    public void AddItem(BlobItem item)
+    /// <param name="cancel">The cancellation token.</param>
+    /// <exception cref="ArgumentNullException">item</exception>
+    /// <exception cref="ArgumentException">item without ID</exception>
+    public async Task AddItemAsync(BlobItem item,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(item);
+        ArgumentException.ThrowIfNullOrEmpty(item.Id, nameof(item));
 
-        // do an upsert as PostgreSql now supports this
-        // https://www.postgresql.org/docs/current/sql-insert.html#SQL-ON-CONFLICT
-        IDbCommand cmd = Connection.CreateCommand();
-        cmd.CommandText = $"INSERT INTO {T_ITEM}(id,user_id,date_modified)\n" +
+        item.DateModified = UtcNow();
+
+        // upsert: https://www.postgresql.org/docs/current/sql-insert.html#SQL-ON-CONFLICT
+        await using NpgsqlCommand cmd = Source.CreateCommand(
+            $"INSERT INTO {T_ITEM}(id,user_id,date_modified)\n" +
             "VALUES(@id,@user_id,@date_modified)\n" +
             "ON CONFLICT(id) DO UPDATE " +
-            "SET user_id=@user_id,date_modified=@date_modified;";
+            "SET user_id=EXCLUDED.user_id,date_modified=EXCLUDED.date_modified;");
+        cmd.Parameters.AddWithValue("id", NpgsqlDbType.Varchar, item.Id);
+        cmd.Parameters.AddWithValue("user_id", NpgsqlDbType.Varchar,
+            item.UserId ?? "");
+        cmd.Parameters.AddWithValue("date_modified", NpgsqlDbType.TimestampTz,
+            item.DateModified);
 
-        AddParameter("@id", DbType.String, item.Id, cmd);
-        AddParameter("@user_id", DbType.String, item.UserId, cmd);
-        AddParameter("@date_modified", DbType.DateTime,
-            DateTime.SpecifyKind(DateTime.UtcNow, DateTimeKind.Utc), cmd);
-
-        cmd.ExecuteNonQuery();
+        await cmd.ExecuteNonQueryAsync(cancel);
     }
 
     /// <summary>
     /// Gets the item with the specified identifier.
     /// </summary>
     /// <param name="id">The item's identifier.</param>
+    /// <param name="cancel">The cancellation token.</param>
     /// <returns>The item, or null if not found.</returns>
     /// <exception cref="ArgumentNullException">id</exception>
-    public BlobItem GetItem(string id)
+    public async Task<BlobItem?> GetItemAsync(string id,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(id);
 
-        IDbCommand cmd = Connection.CreateCommand();
-        cmd.CommandText = $"SELECT id,user_id,date_modified FROM {T_ITEM}\n" +
-            "WHERE id=@id;";
-        AddParameter("@id", DbType.String, id, cmd);
-        using IDataReader reader = cmd.ExecuteReader();
-        if (!reader.Read()) return null;
+        await using NpgsqlCommand cmd = Source.CreateCommand(
+            $"SELECT user_id,date_modified FROM {T_ITEM} WHERE id=@id;");
+        cmd.Parameters.AddWithValue("id", NpgsqlDbType.Varchar, id);
+
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(
+            CommandBehavior.SingleRow, cancel);
+        if (!await reader.ReadAsync(cancel)) return null;
         return new BlobItem
         {
             Id = id,
-            UserId = reader.GetString(1),
-            DateModified = reader.GetDateTime(2)
+            UserId = reader.GetString(0),
+            DateModified = reader.GetDateTime(1)
         };
     }
 
     /// <summary>
-    /// Deletes the item with the specified identifier.
+    /// Deletes the item with the specified identifier, together with its
+    /// content and properties.
     /// </summary>
     /// <param name="id">The identifier.</param>
+    /// <param name="cancel">The cancellation token.</param>
+    /// <returns>True if deleted, false if not found.</returns>
     /// <exception cref="ArgumentNullException">id</exception>
-    public void DeleteItem(string id)
+    public async Task<bool> DeleteItemAsync(string id,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(id);
 
-        IDbCommand cmd = Connection.CreateCommand();
-        cmd.CommandText = $"DELETE FROM {T_ITEM} WHERE id=@id;";
-        AddParameter("@id", DbType.String, id, cmd);
-        cmd.ExecuteNonQuery();
+        // content and properties are deleted in cascade
+        await using NpgsqlCommand cmd = Source.CreateCommand(
+            $"DELETE FROM {T_ITEM} WHERE id=@id;");
+        cmd.Parameters.AddWithValue("id", NpgsqlDbType.Varchar, id);
+        return await cmd.ExecuteNonQueryAsync(cancel) > 0;
     }
 
     /// <summary>
     /// Sets the content for the item with the specified identifier.
     /// </summary>
     /// <param name="content">The content.</param>
+    /// <param name="cancel">The cancellation token.</param>
     /// <returns>True if set, false if item not found.</returns>
     /// <exception cref="ArgumentNullException">content</exception>
-    public bool SetContent(BlobItemContent content)
+    /// <exception cref="ArgumentException">content without stream</exception>
+    public async Task<bool> SetContentAsync(BlobItemContent content,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(content);
+        if (content.Content is null)
+        {
+            throw new ArgumentException("Content stream not set",
+                nameof(content));
+        }
 
-        if (GetItem(content.ItemId) == null) return false;
+        BufferedContent data = await ReadContentAsync(content.Content, cancel);
+        content.Hash = data.Hash;
+        content.Size = data.Size;
+        content.DateModified = UtcNow();
 
-        var t = ReadContent(content.Content);
-        NpgsqlCommand cmd = new(
+        await using NpgsqlCommand cmd = Source.CreateCommand(
             $"INSERT INTO {T_CONT}(item_id,mime_type,hash,size," +
-            $"user_id,date_modified,content)\n" +
-            "VALUES(@item_id,@mime_type,@hash,@size,@user_id,@date_modified,@content)\n" +
-            "ON CONFLICT(item_id) DO UPDATE SET mime_type=@mime_type,hash=@hash," +
-            "size=@size,user_id=@user_id,date_modified=@date_modified," +
-            "content=@content;", (NpgsqlConnection)Connection);
+            "user_id,date_modified,content)\n" +
+            "VALUES(@item_id,@mime_type,@hash,@size,@user_id,@date_modified," +
+            "@content)\n" +
+            "ON CONFLICT(item_id) DO UPDATE SET mime_type=EXCLUDED.mime_type," +
+            "hash=EXCLUDED.hash,size=EXCLUDED.size,user_id=EXCLUDED.user_id," +
+            "date_modified=EXCLUDED.date_modified,content=EXCLUDED.content;");
 
-        AddParameter("@item_id", DbType.String, content.ItemId, cmd);
-        AddParameter("@mime_type", DbType.String, content.MimeType, cmd);
-        AddParameter("@hash", DbType.Int64, t.Item2, cmd);
-        AddParameter("@size", DbType.Int64, t.Item1.Length, cmd);
-        AddParameter("@user_id", DbType.String, content.UserId, cmd);
-        AddParameter("@date_modified", DbType.DateTime,
-            DateTime.SpecifyKind(DateTime.UtcNow, DateTimeKind.Utc), cmd);
+        cmd.Parameters.AddWithValue("item_id", NpgsqlDbType.Varchar,
+            content.ItemId);
+        cmd.Parameters.AddWithValue("mime_type", NpgsqlDbType.Varchar,
+            content.MimeType ?? "");
+        cmd.Parameters.AddWithValue("hash", NpgsqlDbType.Bigint, content.Hash);
+        cmd.Parameters.AddWithValue("size", NpgsqlDbType.Bigint, content.Size);
+        cmd.Parameters.AddWithValue("user_id", NpgsqlDbType.Varchar,
+            content.UserId ?? "");
+        cmd.Parameters.AddWithValue("date_modified", NpgsqlDbType.TimestampTz,
+            content.DateModified);
+        cmd.Parameters.Add(new NpgsqlParameter<ArraySegment<byte>>(
+            "content", NpgsqlDbType.Bytea)
+        {
+            TypedValue = data.Data
+        });
 
-        // https://stackoverflow.com/questions/46128132/how-to-insert-and-retrieve-image-from-postgresql-using-c-sharp
-        NpgsqlParameter p = cmd.CreateParameter();
-        p.ParameterName = "@content";
-        p.NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Bytea;
-        p.Value = t.Item1;
-        cmd.Parameters.Add(p);
-
-        cmd.ExecuteNonQuery();
-        return true;
+        try
+        {
+            await cmd.ExecuteNonQueryAsync(cancel);
+            return true;
+        }
+        catch (PostgresException ex) when (IsForeignKeyViolation(ex))
+        {
+            // the item does not exist
+            return false;
+        }
     }
 
     /// <summary>
     /// Gets the content of the item with the specified identifier.
+    /// When the full content is requested, it is streamed from the
+    /// database: the connection is kept open until the returned content
+    /// stream is disposed.
     /// </summary>
     /// <param name="id">The identifier.</param>
     /// <param name="metadataOnly">True to get only metadata without content.
     /// </param>
+    /// <param name="cancel">The cancellation token.</param>
     /// <returns>The content, or null if not found.</returns>
     /// <exception cref="ArgumentNullException">id</exception>
-    public BlobItemContent GetContent(string id, bool metadataOnly)
+    public async Task<BlobItemContent?> GetContentAsync(string id,
+        bool metadataOnly, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(id);
 
-        if (metadataOnly)
+        const string metaColumns = "mime_type,hash,size,user_id,date_modified";
+        NpgsqlConnection connection = await Source.OpenConnectionAsync(cancel);
+        NpgsqlCommand? cmd = null;
+        NpgsqlDataReader? reader = null;
+        try
         {
-            IDbCommand cmd = Connection.CreateCommand();
-            cmd.CommandText = "SELECT item_id,mime_type,hash,size," +
-                $"user_id,date_modified FROM {T_CONT}\n" +
-                "WHERE item_id=@item_id;";
-            AddParameter("@item_id", DbType.String, id, cmd);
-            using IDataReader reader = cmd.ExecuteReader();
-            if (!reader.Read()) return null;
-            return new BlobItemContent
+            cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT " + metaColumns +
+                (metadataOnly ? "" : ",content") +
+                $" FROM {T_CONT} WHERE item_id=@item_id;";
+            cmd.Parameters.AddWithValue("item_id", NpgsqlDbType.Varchar, id);
+
+            // sequential access allows streaming the content column
+            reader = await cmd.ExecuteReaderAsync(metadataOnly
+                ? CommandBehavior.SingleRow
+                : CommandBehavior.SingleRow | CommandBehavior.SequentialAccess,
+                cancel);
+            if (!await reader.ReadAsync(cancel)) return null;
+
+            BlobItemContent content = new()
             {
                 ItemId = id,
-                MimeType = reader.GetString(1),
-                Hash = reader.GetInt64(2),
-                Size = reader.GetInt64(3),
-                UserId = reader.GetString(4),
-                DateModified = reader.GetDateTime(5)
+                MimeType = reader.GetString(0),
+                Hash = reader.GetInt64(1),
+                Size = reader.GetInt64(2),
+                UserId = reader.GetString(3),
+                DateModified = reader.GetDateTime(4)
             };
+            if (metadataOnly) return content;
+
+            Stream data = await reader.IsDBNullAsync(5, cancel)
+                ? new MemoryStream([], false)
+                : await reader.GetStreamAsync(5, cancel);
+
+            // the stream now owns reader, command and connection
+            content.Content = new ResourceOwningStream(data,
+                reader, cmd, connection);
+            reader = null;
+            cmd = null;
+            connection = null!;
+            return content;
         }
-        else
+        finally
         {
-            NpgsqlCommand cmd = new("SELECT item_id,mime_type," +
-                "hash,size,user_id,date_modified,content\n" +
-                $"FROM {T_CONT} WHERE item_id=@item_id;",
-                (NpgsqlConnection)Connection);
-
-            AddParameter("@item_id", DbType.String, id, cmd);
-
-            using NpgsqlDataReader reader = cmd.ExecuteReader();
-
-            if (!reader.Read()) return null;
-
-            return new BlobItemContent
-            {
-                ItemId = reader.GetString("item_id"),
-                MimeType = reader.GetString("mime_type"),
-                Hash = reader.GetInt64("hash"),
-                Size = reader.GetInt64("size"),
-                UserId = reader.GetString("user_id"),
-                DateModified = reader.GetDateTime("date_modified"),
-                Content = new MemoryStream((byte[])reader["content"])
-            };
+            if (reader != null) await reader.DisposeAsync();
+            if (cmd != null) await cmd.DisposeAsync();
+            if (connection != null) await connection.DisposeAsync();
         }
     }
 
@@ -258,21 +348,22 @@ public sealed class PgSqlSimpleBlobStore : SqlSimpleBlobStore, ISimpleBlobStore
     /// Gets the properties of the item with the specified identifier.
     /// </summary>
     /// <param name="id">The identifier.</param>
-    /// <returns>Properties.</returns>
+    /// <param name="cancel">The cancellation token.</param>
+    /// <returns>Properties sorted by name and value.</returns>
     /// <exception cref="ArgumentNullException">id</exception>
-    public IList<BlobItemProperty> GetProperties(string id)
+    public async Task<IList<BlobItemProperty>> GetPropertiesAsync(string id,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(id);
 
-        IDbCommand cmd = Connection.CreateCommand();
-        cmd.CommandText = $"SELECT id,name,value FROM {T_PROP}\n" +
-            "WHERE item_id=@item_id ORDER BY name,value;";
-        AddParameter("@item_id", DbType.String, id, cmd);
+        await using NpgsqlCommand cmd = Source.CreateCommand(
+            $"SELECT id,name,value FROM {T_PROP}\n" +
+            "WHERE item_id=@item_id ORDER BY name,value,id;");
+        cmd.Parameters.AddWithValue("item_id", NpgsqlDbType.Varchar, id);
 
-        using IDataReader reader = cmd.ExecuteReader();
-        List<BlobItemProperty> properties = new();
-
-        while (reader.Read())
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(cancel);
+        List<BlobItemProperty> properties = [];
+        while (await reader.ReadAsync(cancel))
         {
             properties.Add(new BlobItemProperty
             {
@@ -282,31 +373,69 @@ public sealed class PgSqlSimpleBlobStore : SqlSimpleBlobStore, ISimpleBlobStore
                 Value = reader.GetString(2)
             });
         }
-
         return properties;
     }
 
-    private bool AddProperties(string id, IList<BlobItemProperty> properties,
-        IDbTransaction trans)
+    private static async Task<bool> ItemExistsAsync(string id,
+        NpgsqlConnection connection, NpgsqlTransaction tr,
+        CancellationToken cancel)
     {
-        if (GetItem(id) == null) return false;
+        // lock the item row so that it cannot be deleted while adding
+        await using NpgsqlCommand cmd = new(
+            $"SELECT 1 FROM {T_ITEM} WHERE id=@id FOR SHARE;", connection, tr);
+        cmd.Parameters.AddWithValue("id", NpgsqlDbType.Varchar, id);
+        return await cmd.ExecuteScalarAsync(cancel) is not null;
+    }
 
-        IDbCommand cmd = Connection.CreateCommand();
-        cmd.Transaction = trans;
-        cmd.CommandText = $"INSERT INTO {T_PROP}(item_id,name,value)\n" +
-            "VALUES(@item_id,@name,@value);";
-        AddParameter("@item_id", DbType.String, null, cmd);
-        AddParameter("@name", DbType.String, null, cmd);
-        AddParameter("@value", DbType.String, null, cmd);
+    private static async Task DeletePropertiesAsync(string id,
+        NpgsqlConnection connection, NpgsqlTransaction? tr,
+        CancellationToken cancel)
+    {
+        await using NpgsqlCommand cmd = new(
+            $"DELETE FROM {T_PROP} WHERE item_id=@item_id;", connection, tr);
+        cmd.Parameters.AddWithValue("item_id", NpgsqlDbType.Varchar, id);
+        await cmd.ExecuteNonQueryAsync(cancel);
+    }
 
-        foreach (var prop in properties)
-        {
-            ((DbParameter)cmd.Parameters["item_id"]).Value = id;
-            ((DbParameter)cmd.Parameters["name"]).Value = prop.Name;
-            ((DbParameter)cmd.Parameters["value"]).Value = prop.Value;
-            cmd.ExecuteNonQuery();
-        }
+    private static async Task InsertPropertiesAsync(string id,
+        IList<BlobItemProperty> properties,
+        NpgsqlConnection connection, NpgsqlTransaction tr,
+        CancellationToken cancel)
+    {
+        if (properties.Count == 0) return;
 
+        // insert all the properties in a single statement
+        await using NpgsqlCommand cmd = new(
+            $"INSERT INTO {T_PROP}(item_id,name,value)\n" +
+            "SELECT @item_id,n,v FROM UNNEST(@names,@values) AS t(n,v);",
+            connection, tr);
+        cmd.Parameters.AddWithValue("item_id", NpgsqlDbType.Varchar, id);
+        cmd.Parameters.AddWithValue("names",
+            NpgsqlDbType.Array | NpgsqlDbType.Varchar,
+            properties.Select(p => p.Name ?? "").ToArray());
+        cmd.Parameters.AddWithValue("values",
+            NpgsqlDbType.Array | NpgsqlDbType.Varchar,
+            properties.Select(p => p.Value ?? "").ToArray());
+        await cmd.ExecuteNonQueryAsync(cancel);
+    }
+
+    private async Task<bool> WritePropertiesAsync(string id,
+        IList<BlobItemProperty> properties, bool replace,
+        CancellationToken cancel)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(properties);
+
+        await using NpgsqlConnection connection =
+            await Source.OpenConnectionAsync(cancel);
+        await using NpgsqlTransaction tr =
+            await connection.BeginTransactionAsync(cancel);
+
+        if (!await ItemExistsAsync(id, connection, tr, cancel)) return false;
+        if (replace) await DeletePropertiesAsync(id, connection, tr, cancel);
+        await InsertPropertiesAsync(id, properties, connection, tr, cancel);
+
+        await tr.CommitAsync(cancel);
         return true;
     }
 
@@ -315,74 +444,38 @@ public sealed class PgSqlSimpleBlobStore : SqlSimpleBlobStore, ISimpleBlobStore
     /// </summary>
     /// <param name="id">The identifier.</param>
     /// <param name="properties">The properties.</param>
+    /// <param name="cancel">The cancellation token.</param>
     /// <returns>True if added, false if target item not found.</returns>
     /// <exception cref="ArgumentNullException">id or properties</exception>
-    public bool AddProperties(string id, IList<BlobItemProperty> properties)
-    {
-        ArgumentNullException.ThrowIfNull(id);
-        ArgumentNullException.ThrowIfNull(properties);
-
-        using IDbTransaction trans = Connection.BeginTransaction();
-        try
-        {
-            if (!AddProperties(id, properties, trans)) return false;
-            trans.Commit();
-            return true;
-        }
-        catch (Exception ex)
-        {
-            trans.Rollback();
-            Debug.WriteLine(ex.ToString());
-            throw;
-        }
-    }
+    public Task<bool> AddPropertiesAsync(string id,
+        IList<BlobItemProperty> properties, CancellationToken cancel = default)
+        => WritePropertiesAsync(id, properties, false, cancel);
 
     /// <summary>
-    /// Sets the properties.
+    /// Sets the properties, replacing any existing ones.
     /// </summary>
     /// <param name="id">The identifier.</param>
     /// <param name="properties">The properties.</param>
+    /// <param name="cancel">The cancellation token.</param>
     /// <returns>True if set, false if target item not found.</returns>
     /// <exception cref="ArgumentNullException">id or properties</exception>
-    public bool SetProperties(string id, IList<BlobItemProperty> properties)
-    {
-        ArgumentNullException.ThrowIfNull(id);
-        ArgumentNullException.ThrowIfNull(properties);
-
-        using IDbTransaction trans = Connection.BeginTransaction();
-        try
-        {
-            DeleteProperties(id);
-            if (!AddProperties(id, properties, trans)) return false;
-            trans.Commit();
-            return true;
-        }
-        catch (Exception ex)
-        {
-            trans.Rollback();
-            Debug.WriteLine(ex.ToString());
-            throw;
-        }
-    }
-
-    private void DeleteProperties(string id, IDbTransaction trans)
-    {
-        IDbCommand cmd = Connection.CreateCommand();
-        cmd.Transaction = trans;
-        cmd.CommandText = $"DELETE FROM {T_PROP} WHERE item_id=@item_id;";
-        AddParameter("@item_id", DbType.String, id, cmd);
-        cmd.ExecuteNonQuery();
-    }
+    public Task<bool> SetPropertiesAsync(string id,
+        IList<BlobItemProperty> properties, CancellationToken cancel = default)
+        => WritePropertiesAsync(id, properties, true, cancel);
 
     /// <summary>
     /// Deletes the properties.
     /// </summary>
     /// <param name="id">The identifier.</param>
+    /// <param name="cancel">The cancellation token.</param>
     /// <exception cref="ArgumentNullException">id</exception>
-    public void DeleteProperties(string id)
+    public async Task DeletePropertiesAsync(string id,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(id);
 
-        DeleteProperties(id, null);
+        await using NpgsqlConnection connection =
+            await Source.OpenConnectionAsync(cancel);
+        await DeletePropertiesAsync(id, connection, null, cancel);
     }
 }

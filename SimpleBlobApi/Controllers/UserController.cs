@@ -7,20 +7,14 @@ using Microsoft.Extensions.Logging;
 namespace SimpleBlobApi.Controllers;
 
 /// <summary>
-/// Users browsing and updates.
+/// Users browsing and updates. User data are returned as
+/// <see cref="NamedUserView"/> objects, which do not expose sensitive data.
 /// </summary>
+/// <param name="repository">The repository.</param>
+/// <param name="logger">The logger.</param>
 [ApiController]
-public sealed class UserController :
-    UserControllerBase<NamedUser, NamedUserBindingModel>
+public sealed class UserController(IUserRepository<NamedUser> repository,
+    ILogger<UserController> logger) :
+    UserControllerBase<NamedUser, NamedUserBindingModel>(repository, logger)
 {
-    /// <summary>
-    /// Initializes a new instance of the <see cref="UserController"/> class.
-    /// </summary>
-    /// <param name="repository">The repository.</param>
-    /// <param name="logger">The logger.</param>
-    public UserController(IUserRepository<NamedUser> repository,
-        ILogger<UserController> logger)
-        : base(repository, logger)
-    {
-    }
 }

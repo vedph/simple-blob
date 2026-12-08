@@ -1,10 +1,9 @@
+# Publishes the CLI tool (framework-dependent) for the main platforms
+# into blob/bin/Release, zipping each output.
 dotnet build -c Release
 
-# dotnet publish -c Release -r win-x64 --no-self-contained
-dotnet publish -c Release -r win-x64 --self-contained False
-dotnet publish -c Release -r linux-x64 --self-contained False
-dotnet publish -c Release -r osx-x64 --self-contained False
-
-compress-archive -path .\blob\bin\Release\net8.0\win-x64\publish\* -DestinationPath .\blob\bin\Release\blob-win-x64.zip -Force
-compress-archive -path .\blob\bin\Release\net8.0\linux-x64\publish\* -DestinationPath .\blob\bin\Release\blob-linux-x64.zip -Force
-compress-archive -path .\blob\bin\Release\net8.0\osx-x64\publish\* -DestinationPath .\blob\bin\Release\blob-osx-x64.zip -Force
+foreach ($rid in @("win-x64", "linux-x64", "osx-x64", "osx-arm64")) {
+    dotnet publish .\blob\blob.csproj -c Release -r $rid --self-contained false
+    Compress-Archive -Path ".\blob\bin\Release\net11.0\$rid\publish\*" `
+        -DestinationPath ".\blob\bin\Release\blob-$rid.zip" -Force
+}

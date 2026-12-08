@@ -1,80 +1,55 @@
-﻿using Fusi.Cli.Auth.Commands;
-using Fusi.Cli.Auth.Services;
-using Microsoft.Extensions.Logging;
+﻿using Fusi.Cli.Auth.Services;
+using Serilog;
 using SimpleBlob.Cli.Services;
 using Spectre.Console;
 using Spectre.Console.Cli;
-using System;
 using System.ComponentModel;
-using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace SimpleBlob.Cli.Commands;
 
-internal sealed class DeleteItemCommand : AsyncCommand<DeleteItemCommandSettings>
+/// <summary>
+/// Delete item command.
+/// </summary>
+/// <param name="settings">The CLI settings.</param>
+internal sealed class DeleteItemCommand(ICliAuthSettings settings)
+    : BlobCommandBase<DeleteItemCommandSettings>(settings)
 {
-    private readonly ICliAuthSettings _settings;
+    protected override string Title => "Delete item";
+    protected override Color TitleColor => Color.Red;
 
-    public DeleteItemCommand(ICliAuthSettings settings)
+    protected override async Task<int> RunAsync(BlobApiClient client,
+        DeleteItemCommandSettings settings, CancellationToken cancel)
     {
-        _settings = settings
-            ?? throw new ArgumentNullException(nameof(settings));
-    }
+        string id = settings.Id!;
 
-    public override async Task<int> ExecuteAsync(CommandContext context,
-        DeleteItemCommandSettings settings)
-    {
-        AnsiConsole.MarkupLine("[red underline]DELETE ITEM[/]");
-        CliAppContext.Logger?.LogInformation("---DELETE ITEM---");
-
-        // prompt for userID/password if required
-        LoginCredentials credentials = new(
-            settings.User,
-            settings.Password);
-        credentials.PromptIfRequired();
-
-        try
+        if (!settings.IsConfirmed &&
+            !await AnsiConsole.PromptAsync(new ConfirmationPrompt(
+                $"Delete item [cyan]{Markup.Escape(id)}[/] with its content " +
+                "and properties?") { DefaultValue = false }, cancel))
         {
-            // login
-            ApiLogin? login = await CommandHelper.LoginAndNotify(
-                _settings.ApiRootUri, credentials);
-            if (login == null) return 2;
-
-            // prompt for confirmation if required
-            if (!settings.IsConfirmed &&
-                !AnsiConsole.Confirm($"Delete item {settings.Id}? ", false))
-            {
-                return 0;
-            }
-
-            // setup client
-            using HttpClient client = CommandHelper.GetClient(_settings.ApiRootUri,
-                login.Token);
-
-            // delete
-            await AnsiConsole.Status().Start("Deleting item...", async ctx =>
-            {
-                ctx.Status(settings.Id!);
-                ctx.Spinner(Spinner.Known.Star);
-
-                HttpResponseMessage response =
-                    await client.DeleteAsync($"items/{settings.Id}");
-                response.EnsureSuccessStatusCode();
-            });
-
-            AnsiConsole.MarkupLine($"[green]Deleted item {settings.Id}[/]");
-
-            return 0;
+            AnsiConsole.MarkupLine("[grey]Nothing deleted.[/]");
+            return EXIT_OK;
         }
-        catch (Exception ex)
+
+        bool deleted = await AnsiConsole.Status().Spinner(Spinner.Known.Dots)
+            .StartAsync("Deleting item...",
+                _ => client.DeleteItemAsync(id, cancel));
+
+        if (!deleted)
         {
-            CliHelper.ShowError(ex);
-            return 2;
+            AnsiConsole.MarkupLineInterpolated($"[yellow]Item not found: {id}[/]");
+            return EXIT_NOT_FOUND;
         }
+
+        Log.Information("Deleted item {ItemId}", id);
+        AnsiConsole.MarkupLineInterpolated($"[green]Deleted item[/] [cyan]{id}[/]");
+        return EXIT_OK;
     }
 }
 
-internal sealed class DeleteItemCommandSettings : AuthCommandSettings
+internal sealed class DeleteItemCommandSettings : BlobCommandSettings
 {
     [CommandArgument(0, "<ITEM_ID>")]
     [Description("The ID of the item to delete")]

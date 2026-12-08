@@ -15,25 +15,17 @@ public class BlobItem
     /// rewritten into <c>/</c> by some services like Kestrel
     /// (https://techblog.dorogin.com/how-to-pass-a-value-with-a-backslash-to-asp-net-4c8540a65f85).
     /// </summary>
-    public string Id { get; set; }
+    public string Id { get; set; } = "";
 
     /// <summary>
     /// Gets or sets the identifier of the user who last modified this item.
     /// </summary>
-    public string UserId { get; set; }
+    public string UserId { get; set; } = "";
 
     /// <summary>
-    /// The date and time of the last modification.
+    /// The date and time of the last modification (UTC).
     /// </summary>
-    public DateTime DateModified { get; set; }
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="BlobItem"/> class.
-    /// </summary>
-    public BlobItem()
-    {
-        DateModified = DateTime.UtcNow;
-    }
+    public DateTime DateModified { get; set; } = DateTime.UtcNow;
 
     /// <summary>
     /// Converts to string.
@@ -41,8 +33,5 @@ public class BlobItem
     /// <returns>
     /// A <see cref="string" /> that represents this instance.
     /// </returns>
-    public override string ToString()
-    {
-        return $"{Id} by {UserId} at {DateModified}";
-    }
+    public override string ToString() => $"{Id} by {UserId} at {DateModified}";
 }

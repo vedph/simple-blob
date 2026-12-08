@@ -6,21 +6,25 @@ namespace SimpleBlob.Core;
 /// <summary>
 /// A BLOB item's content.
 /// </summary>
+/// <remarks>When a store returns a content with its <see cref="Content"/>
+/// stream, the caller owns that stream and must dispose it: this may release
+/// resources like database connections kept open to stream the data.
+/// </remarks>
 public class BlobItemContent
 {
     /// <summary>
     /// Gets or sets the identifier of the item this content belongs to.
     /// </summary>
-    public string ItemId { get; set; }
+    public string ItemId { get; set; } = "";
 
     /// <summary>
     /// Gets or sets the MIME type of the item.
     /// </summary>
-    public string MimeType { get; set; }
+    public string MimeType { get; set; } = "";
 
     /// <summary>
-    /// Gets or sets the item's content hash (CRC32C).
-    /// See https://github.com/force-net/Crc32.NET.
+    /// Gets or sets the item's content hash (CRC-32, as computed by
+    /// <see cref="ContentHash"/>).
     /// </summary>
     public long Hash { get; set; }
 
@@ -30,27 +34,20 @@ public class BlobItemContent
     public long Size { get; set; }
 
     /// <summary>
-    /// Gets or sets the content stream.
+    /// Gets or sets the content stream. This is null when only metadata
+    /// were requested.
     /// </summary>
-    public Stream Content { get; set; }
+    public Stream? Content { get; set; }
 
     /// <summary>
     /// Gets or sets the identifier of the user who last modified this item.
     /// </summary>
-    public string UserId { get; set; }
+    public string UserId { get; set; } = "";
 
     /// <summary>
-    /// The date and time of the last modification.
+    /// The date and time of the last modification (UTC).
     /// </summary>
-    public DateTime DateModified { get; set; }
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="BlobItemContent"/> class.
-    /// </summary>
-    public BlobItemContent()
-    {
-        DateModified = DateTime.UtcNow;
-    }
+    public DateTime DateModified { get; set; } = DateTime.UtcNow;
 
     /// <summary>
     /// Converts to string.
@@ -58,8 +55,5 @@ public class BlobItemContent
     /// <returns>
     /// A <see cref="string" /> that represents this instance.
     /// </returns>
-    public override string ToString()
-    {
-        return $"{ItemId} [{MimeType}] {Size}";
-    }
+    public override string ToString() => $"{ItemId} [{MimeType}] {Size}";
 }

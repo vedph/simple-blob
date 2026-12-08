@@ -1,36 +1,24 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
-    <IncludeSymbols>true</IncludeSymbols>
-    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
-    <NeutralLanguage>en-US</NeutralLanguage>
-    <Authors>Daniele Fusi</Authors>
-    <Company>Fusi</Company>
-    <Product>Simple BLOB</Product>
-    <Description>Simple BLOB PostgreSql store.</Description>
-    <Copyright>by Daniele Fusi 2021</Copyright>
-    <Version>4.0.0</Version>
-    <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
-    <PackageTags>BLOB;PostgreSql</PackageTags>
-    <FileVersion>4.0.0</FileVersion>
-    <AssemblyVersion>4.0.0</AssemblyVersion>
-  </PropertyGroup>
+	<PropertyGroup>
+		<IncludeSymbols>true</IncludeSymbols>
+		<SymbolPackageFormat>snupkg</SymbolPackageFormat>
+		<GenerateDocumentationFile>true</GenerateDocumentationFile>
+		<Description>Simple BLOB PostgreSql store.</Description>
+		<PackageTags>BLOB;PostgreSql</PackageTags>
+	</PropertyGroup>
 
-  <ItemGroup>
-    <None Remove="Assets\Schema.pgsql" />
-  </ItemGroup>
+	<ItemGroup>
+		<None Remove="Assets\Schema.pgsql" />
+		<EmbeddedResource Include="Assets\Schema.pgsql" />
+	</ItemGroup>
 
-  <ItemGroup>
-    <EmbeddedResource Include="Assets\Schema.pgsql" />
-  </ItemGroup>
+	<ItemGroup>
+		<PackageReference Include="Npgsql" Version="11.0.0" />
+	</ItemGroup>
 
-  <ItemGroup>
-    <PackageReference Include="Npgsql" Version="9.0.2" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <ProjectReference Include="..\SimpleBlob.Sql\SimpleBlob.Sql.csproj" />
-  </ItemGroup>
+	<ItemGroup>
+		<ProjectReference Include="..\SimpleBlob.Sql\SimpleBlob.Sql.csproj" />
+	</ItemGroup>
 
 </Project>

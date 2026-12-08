@@ -1,6 +1,7 @@
 ﻿using MessagingApi;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
+using System;
 using System.IO;
 using System.Text;
 
@@ -8,48 +9,32 @@ namespace SimpleBlobApi.Services;
 
 /// <summary>
 /// File-based message builder service. This service uses templates from
-/// the <c>messages</c> folder in the web root path.
+/// the <c>wwwroot/messages</c> folder in the content root path.
 /// </summary>
-public sealed class FileMessageBuilderService : MessageBuilderServiceBase
+/// <param name="options">The options.</param>
+/// <param name="environment">The environment.</param>
+public sealed class FileMessageBuilderService(MessagingOptions options,
+    IHostEnvironment environment) : MessageBuilderServiceBase(options)
 {
-    private readonly string _messageDir;
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="FileMessageBuilderService"/>
-    /// class.
-    /// </summary>
-    /// <param name="environment">The environment.</param>
-    /// <param name="options">The options.</param>
-    public FileMessageBuilderService(MessagingOptions options,
-        IHostEnvironment environment) : base(options)
-    {
-        // http://stackoverflow.com/questions/35842547/read-solution-data-files-asp-net-core/35863315
-        _messageDir = Path.Combine(
-            environment.ContentRootPath,
-            "wwwroot",
-            "messages") + Path.DirectorySeparatorChar;
-    }
+    private readonly string _messageDir = Path.Combine(
+        (environment ?? throw new ArgumentNullException(nameof(environment)))
+            .ContentRootPath, "wwwroot", "messages");
 
     /// <summary>
     /// Loads the template with the specified name.
     /// </summary>
     /// <param name="templateName">Name of the template.</param>
-    /// <returns>
-    /// template text, or null if not found
-    /// </returns>
-    protected override string LoadTemplate(string templateName)
+    /// <returns>Template text, or null if not found.</returns>
+    protected override string? LoadTemplate(string templateName)
     {
-        // https://docs.microsoft.com/en-us/aspnet/core/fundamentals/file-providers?view=aspnetcore-3.0
+        if (!Directory.Exists(_messageDir)) return null;
 
-        PhysicalFileProvider provider = new(_messageDir);
+        // the physical file provider prevents access outside its root
+        using PhysicalFileProvider provider = new(_messageDir);
         IFileInfo info = provider.GetFileInfo(templateName + ".html");
         if (!info.Exists) return null;
 
-        string template;
-        using (StreamReader reader = new(info.CreateReadStream(), Encoding.UTF8))
-        {
-            template = reader.ReadToEnd();
-        }
-        return template;
+        using StreamReader reader = new(info.CreateReadStream(), Encoding.UTF8);
+        return reader.ReadToEnd();
     }
 }

@@ -13,17 +13,17 @@ public class BlobItemProperty
     /// <summary>
     /// Gets or sets the item identifier.
     /// </summary>
-    public string ItemId { get; set; }
+    public string ItemId { get; set; } = "";
 
     /// <summary>
     /// Gets or sets the property name.
     /// </summary>
-    public string Name { get; set; }
+    public string Name { get; set; } = "";
 
     /// <summary>
     /// Gets or sets the property value.
     /// </summary>
-    public string Value { get; set; }
+    public string Value { get; set; } = "";
 
     /// <summary>
     /// Converts to string.
@@ -31,8 +31,5 @@ public class BlobItemProperty
     /// <returns>
     /// A <see cref="string" /> that represents this instance.
     /// </returns>
-    public override string ToString()
-    {
-        return $"{Name}={Value} ({ItemId})";
-    }
+    public override string ToString() => $"{Name}={Value} ({ItemId})";
 }

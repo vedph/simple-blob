@@ -16,34 +16,25 @@ public sealed class BlobItemPropertiesModel
     /// </summary>
     [Required]
     [MaxLength(300)]
-    public string ItemId { get; set; }
+    public string ItemId { get; set; } = "";
 
     /// <summary>
     /// The properties.
     /// </summary>
-    public BlobItemPropertyModel[] Properties { get; set; }
+    [MaxLength(1000)]
+    public BlobItemPropertyModel[]? Properties { get; set; }
 
     /// <summary>
     /// Converts this model into a list of properties.
     /// </summary>
     /// <returns>Properties.</returns>
-    public IList<BlobItemProperty> ToProperties()
-    {
-        List<BlobItemProperty> properties = new List<BlobItemProperty>();
-        if (Properties?.Length > 0)
+    public IList<BlobItemProperty> ToProperties() =>
+        Properties?.Select(p => new BlobItemProperty
         {
-            foreach (BlobItemPropertyModel p in Properties)
-            {
-                properties.Add(new BlobItemProperty
-                {
-                    ItemId = ItemId,
-                    Name = p.Name,
-                    Value = p.Value
-                });
-            }
-        }
-        return properties;
-    }
+            ItemId = ItemId,
+            Name = p.Name,
+            Value = p.Value ?? ""
+        }).ToList() ?? [];
 
     /// <summary>
     /// Converts to string.
@@ -53,13 +44,12 @@ public sealed class BlobItemPropertiesModel
     /// </returns>
     public override string ToString()
     {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new();
         sb.Append("ItemId=").Append(ItemId);
         if (Properties?.Length > 0)
         {
             sb.Append(": ");
-            sb.Append(string.Join("; ",
-                Properties.Select(p => $"{p.Name}={p.Value}")));
+            sb.AppendJoin("; ", Properties.Select(p => p.ToString()));
         }
         return sb.ToString();
     }
@@ -75,13 +65,13 @@ public sealed class BlobItemPropertyModel
     /// </summary>
     [Required]
     [MaxLength(100)]
-    public string Name { get; set; }
+    public string Name { get; set; } = "";
 
     /// <summary>
     /// The property value.
     /// </summary>
     [MaxLength(1000)]
-    public string Value { get; set; }
+    public string? Value { get; set; }
 
     /// <summary>
     /// Converts to string.
@@ -89,8 +79,5 @@ public sealed class BlobItemPropertyModel
     /// <returns>
     /// A <see cref="string" /> that represents this instance.
     /// </returns>
-    public override string ToString()
-    {
-        return $"{Name}={Value}";
-    }
+    public override string ToString() => $"{Name}={Value}";
 }

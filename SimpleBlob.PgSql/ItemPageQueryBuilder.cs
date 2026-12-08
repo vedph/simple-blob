@@ -1,7 +1,10 @@
-﻿using SimpleBlob.Core;
+﻿using Npgsql;
+using NpgsqlTypes;
+using SimpleBlob.Core;
 using SimpleBlob.Sql;
 using System;
-using System.Data;
+using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 
 namespace SimpleBlob.PgSql;
@@ -11,160 +14,182 @@ namespace SimpleBlob.PgSql;
 /// </summary>
 public static class ItemPageQueryBuilder
 {
-    private static void AppendClause(int n, string name, string op,
-        string value, StringBuilder sb)
+    private static DateTime ToUtc(DateTime dt) => dt.Kind switch
     {
-        // WHERE/AND name op value
-        sb.Append(n == 1 ? "\nWHERE\n" : "\nAND\n");
-        sb.Append(name);
-        sb.Append(' ').Append(op).Append(' ');
-        sb.Append(value);
+        DateTimeKind.Utc => dt,
+        DateTimeKind.Local => dt.ToUniversalTime(),
+        _ => DateTime.SpecifyKind(dt, DateTimeKind.Utc)
+    };
+
+    private static string BuildPropertiesClause(
+        IList<BlobItemPropertyFilter> properties, NpgsqlCommand cmd)
+    {
+        // EXISTS(SELECT 1 FROM item_property AS ip WHERE ip.item_id=i.id
+        // AND ((ip.name=@p1n AND ip.value LIKE @p1v) OR ...))
+        StringBuilder sb = new();
+        sb.Append("EXISTS(SELECT 1 FROM ").Append(SqlSimpleBlobStore.T_PROP)
+          .Append(" AS ip WHERE ip.item_id=i.id AND (");
+
+        for (int i = 0; i < properties.Count; i++)
+        {
+            if (i > 0) sb.Append(" OR ");
+
+            BlobItemPropertyFilter p = properties[i];
+            string pn = $"p{i + 1}n";
+            cmd.Parameters.AddWithValue(pn, NpgsqlDbType.Varchar, p.Name);
+            sb.Append("(ip.name=@").Append(pn);
+
+            string value = p.Value ?? "*";
+            if (value != "*")
+            {
+                string pv = $"p{i + 1}v";
+                if (SqlLikePattern.HasWildcards(value))
+                {
+                    cmd.Parameters.AddWithValue(pv, NpgsqlDbType.Varchar,
+                        SqlLikePattern.ToLike(value));
+                    sb.Append(" AND ip.value LIKE @").Append(pv);
+                }
+                else
+                {
+                    cmd.Parameters.AddWithValue(pv, NpgsqlDbType.Varchar, value);
+                    sb.Append(" AND ip.value=@").Append(pv);
+                }
+            }
+            sb.Append(')');
+        }
+        sb.Append("))");
+        return sb.ToString();
     }
 
     /// <summary>
-    /// Builds the query for the specified filter.
+    /// Builds the queries for the specified filter, adding the required
+    /// parameters to <paramref name="cmd"/>. Both the returned queries
+    /// use the same parameters.
     /// </summary>
     /// <param name="filter">The filter.</param>
     /// <param name="cmd">The target command.</param>
-    /// <returns>Query with 1=data query and 2=count query.</returns>
-    public static Tuple<string, string> Build(BlobItemFilter filter, IDbCommand cmd)
+    /// <returns>Queries.</returns>
+    /// <exception cref="ArgumentNullException">filter or cmd</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Invalid page number
+    /// or size.</exception>
+    public static ItemPageQuery Build(BlobItemFilter filter, NpgsqlCommand cmd)
     {
-        bool fromContent = false;
+        ArgumentNullException.ThrowIfNull(filter);
+        ArgumentNullException.ThrowIfNull(cmd);
+        ArgumentOutOfRangeException.ThrowIfLessThan(filter.PageNumber, 1,
+            nameof(filter));
+        ArgumentOutOfRangeException.ThrowIfLessThan(filter.PageSize, 1,
+            nameof(filter));
 
-        // head = ... item AS i
-        StringBuilder head = new();
-        head.Append(SqlSimpleBlobStore.T_ITEM).Append(" AS i");
+        List<string> clauses = [];
 
-        // tail will contain WHERE clauses
-        StringBuilder tail = new();
-        int n = 0;
+        // content is required for MIME type and size filters (inner join);
+        // the user filter matches either the item or its content, which
+        // may be missing (left join)
+        bool contentRequired = !string.IsNullOrEmpty(filter.MimeType)
+            || filter.MinSize > 0 || filter.MaxSize > 0;
+        bool hasUser = !string.IsNullOrEmpty(filter.UserId);
 
-        // path
+        // ID
         if (!string.IsNullOrEmpty(filter.Id))
         {
-            if (filter.Id.Contains('*') || filter.Id.Contains('?'))
+            if (SqlLikePattern.HasWildcards(filter.Id))
             {
-                string path = filter.Id.Replace('*', '%').Replace('?', '_');
-
-                SqlSimpleBlobStore.AddParameter(
-                    "@id", DbType.String, path, cmd);
-                AppendClause(++n, "id", "LIKE", "@id", tail);
+                cmd.Parameters.AddWithValue("id", NpgsqlDbType.Varchar,
+                    SqlLikePattern.ToLike(filter.Id));
+                clauses.Add("i.id LIKE @id");
             }
             else
             {
-                SqlSimpleBlobStore.AddParameter(
-                    "@id", DbType.String, filter.Id, cmd);
-                AppendClause(++n, "id", "=", "@id", tail);
+                cmd.Parameters.AddWithValue("id", NpgsqlDbType.Varchar,
+                    filter.Id);
+                clauses.Add("i.id=@id");
             }
         }
 
         // MIME type
         if (!string.IsNullOrEmpty(filter.MimeType))
         {
-            fromContent = true;
-            head.Append("\nINNER JOIN ").Append(SqlSimpleBlobStore.T_CONT)
-                .Append(" AS ic ON i.id=ic.item_id");
-            SqlSimpleBlobStore.AddParameter(
-                "@mime_type", DbType.String, filter.MimeType, cmd);
-            AppendClause(++n, "ic.mime_type", "=", "@mime_type", tail);
+            cmd.Parameters.AddWithValue("mime_type", NpgsqlDbType.Varchar,
+                filter.MimeType);
+            clauses.Add("ic.mime_type=@mime_type");
         }
 
         // min date
-        if (filter.MinDateModified != null)
+        if (filter.MinDateModified.HasValue)
         {
-            SqlSimpleBlobStore.AddParameter("@min_date", DbType.DateTime,
-                filter.MinDateModified.Value, cmd);
-            AppendClause(++n, "i.date_modified", ">=", "@min_date", tail);
+            cmd.Parameters.AddWithValue("min_date", NpgsqlDbType.TimestampTz,
+                ToUtc(filter.MinDateModified.Value));
+            clauses.Add("i.date_modified>=@min_date");
         }
 
         // max date
-        if (filter.MaxDateModified != null)
+        if (filter.MaxDateModified.HasValue)
         {
-            SqlSimpleBlobStore.AddParameter("@max_date", DbType.DateTime,
-                filter.MaxDateModified.Value, cmd);
-            AppendClause(++n, "i.date_modified", "<=", "@max_date", tail);
+            cmd.Parameters.AddWithValue("max_date", NpgsqlDbType.TimestampTz,
+                ToUtc(filter.MaxDateModified.Value));
+            clauses.Add("i.date_modified<=@max_date");
         }
 
         // min size
         if (filter.MinSize > 0)
         {
-            if (!fromContent)
-            {
-                head.Append("\nINNER JOIN ").Append(SqlSimpleBlobStore.T_CONT)
-                    .Append(" AS ic ON i.id=ic.item_id");
-                fromContent = true;
-            }
-            SqlSimpleBlobStore.AddParameter(
-                "@min_size", DbType.Int64, filter.MinSize, cmd);
-            AppendClause(++n, "ic.size", ">=", "@min_size", tail);
+            cmd.Parameters.AddWithValue("min_size", NpgsqlDbType.Bigint,
+                filter.MinSize);
+            clauses.Add("ic.size>=@min_size");
         }
 
         // max size
         if (filter.MaxSize > 0)
         {
-            if (!fromContent)
-            {
-                head.Append("\nINNER JOIN ").Append(SqlSimpleBlobStore.T_CONT)
-                    .Append(" AS ic ON i.id=ic.item_id");
-                fromContent = true;
-            }
-            SqlSimpleBlobStore.AddParameter(
-                "@max_size", DbType.Int64, filter.MaxSize, cmd);
-            AppendClause(++n, "ic.size", "<=", "@max_size", tail);
+            cmd.Parameters.AddWithValue("max_size", NpgsqlDbType.Bigint,
+                filter.MaxSize);
+            clauses.Add("ic.size<=@max_size");
         }
 
         // user ID
-        if (!string.IsNullOrEmpty(filter.UserId))
+        if (hasUser)
         {
-            if (!fromContent)
-            {
-                head.Append("\nINNER JOIN ").Append(SqlSimpleBlobStore.T_CONT)
-                    .Append(" AS ic ON i.id=ic.item_id");
-            }
-            SqlSimpleBlobStore.AddParameter("@user_id", DbType.String,
-                filter.UserId, cmd);
-
-            tail.Append(n == 1 ? "\nWHERE\n" : "\nAND\n")
-                .Append("(i.user_id=@user_id OR ic.user_id=@user_id)");
+            cmd.Parameters.AddWithValue("user_id", NpgsqlDbType.Varchar,
+                filter.UserId!);
+            clauses.Add("(i.user_id=@user_id OR ic.user_id=@user_id)");
         }
 
         // properties
         if (filter.Properties?.Count > 0)
+            clauses.Add(BuildPropertiesClause(filter.Properties, cmd));
+
+        // FROM ... WHERE ...
+        StringBuilder from = new();
+        from.Append(SqlSimpleBlobStore.T_ITEM).Append(" AS i");
+        if (contentRequired)
         {
-            StringBuilder sub = new();
-            sub.Append("SELECT id FROM ").Append(SqlSimpleBlobStore.T_PROP)
-                .AppendLine(" AS ip WHERE");
-
-            for (int i = 0; i < filter.Properties.Count; i++)
-            {
-                if (i > 0) sub.Append("\nOR\n");
-
-                string pn = $"@p{i + 1}n";
-                string pv = $"@p{i + 1}v";
-                SqlSimpleBlobStore.AddParameter(
-                    pn, DbType.String, filter.Properties[i].Item1, cmd);
-                SqlSimpleBlobStore.AddParameter(
-                    pv, DbType.String, filter.Properties[i].Item2, cmd);
-                sub.Append("(ip.item_id=i.id AND ip.name=").Append(pn)
-                   .Append(" AND ip.value LIKE ").Append(pv).Append(')');
-            }
-            if (++n > 1) tail.Append(" AND ");
-            tail.Append("EXISTS(").Append(sub).Append(')');
+            from.Append(" INNER JOIN ").Append(SqlSimpleBlobStore.T_CONT)
+                .Append(" AS ic ON i.id=ic.item_id");
         }
+        else if (hasUser)
+        {
+            from.Append(" LEFT JOIN ").Append(SqlSimpleBlobStore.T_CONT)
+                .Append(" AS ic ON i.id=ic.item_id");
+        }
+        if (clauses.Count > 0)
+            from.Append("\nWHERE ").Append(string.Join("\nAND ", clauses));
 
-        StringBuilder data = new();
-        data.Append("SELECT i.id,i.user_id,i.date_modified FROM ");
-        data.Append(head);
-        if (tail.Length > 0) data.Append(tail);
-        data.Append("\nORDER BY i.id OFFSET ").Append(filter.GetSkipCount())
-            .Append(" LIMIT ").Append(filter.PageSize).Append(';');
+        string data = "SELECT i.id,i.user_id,i.date_modified FROM " + from +
+            "\nORDER BY i.id OFFSET " +
+            filter.GetSkipCount().ToString(CultureInfo.InvariantCulture) +
+            " LIMIT " +
+            filter.PageSize.ToString(CultureInfo.InvariantCulture) + ";";
+        string count = "SELECT COUNT(i.id) FROM " + from + ";";
 
-        StringBuilder tot = new();
-        tot.Append("SELECT COUNT(i.id) FROM ");
-        tot.Append(head);
-        if (tail.Length > 0) tot.Append(tail);
-        tot.Append(';');
-
-        return Tuple.Create(data.ToString(), tot.ToString());
+        return new ItemPageQuery(data, count);
     }
 }
+
+/// <summary>
+/// The queries built by <see cref="ItemPageQueryBuilder"/>.
+/// </summary>
+/// <param name="Data">The query returning the page's items.</param>
+/// <param name="Count">The query returning the total count of matching
+/// items.</param>
+public sealed record ItemPageQuery(string Data, string Count);

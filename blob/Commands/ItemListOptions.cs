@@ -1,21 +1,24 @@
-﻿using Fusi.Cli.Auth.Commands;
+﻿using Spectre.Console;
 using Spectre.Console.Cli;
 using System;
 using System.ComponentModel;
 
 namespace SimpleBlob.Cli.Commands;
 
-internal class ItemListSettings : AuthCommandSettings
+/// <summary>
+/// Settings for commands filtering items.
+/// </summary>
+internal class ItemListSettings : BlobCommandSettings
 {
     [CommandOption("-n|--pagenr <NUMBER>")]
     [Description("The page number (1-N)")]
     [DefaultValue(1)]
-    public int PageNumber { get; set; }
+    public int PageNumber { get; set; } = 1;
 
     [CommandOption("-z|--pagesz <SIZE>")]
-    [Description("The page size")]
+    [Description("The page size (1-100)")]
     [DefaultValue(20)]
-    public int PageSize { get; set; }
+    public int PageSize { get; set; } = 20;
 
     [CommandOption("-i|--id <ITEM_ID>")]
     [Description("The ID filter (wildcards ? and *)")]
@@ -26,32 +29,37 @@ internal class ItemListSettings : AuthCommandSettings
     public string? MimeType { get; set; }
 
     [CommandOption("--datemin <DATE>")]
-    [Description("The minimum last-modified date")]
+    [Description("The minimum last-modified date (UTC)")]
     public DateTime? MinDateModified { get; set; }
 
     [CommandOption("--datemax <DATE>")]
-    [Description("The maximum last-modified date")]
+    [Description("The maximum last-modified date (UTC)")]
     public DateTime? MaxDateModified { get; set; }
 
     [CommandOption("--szmin <SIZE>")]
-    [Description("The minimum size")]
+    [Description("The minimum size in bytes")]
     public long MinSize { get; set; }
 
     [CommandOption("--szmax <SIZE>")]
-    [Description("The maximum size")]
+    [Description("The maximum size in bytes")]
     public long MaxSize { get; set; }
 
     [CommandOption("-l|--lastuser <USER_NAME>")]
-    [Description("The last user who modified the item")]
+    [Description("The last user who modified the item or its content")]
     public string? LastUserId { get; set; }
 
     [CommandOption("--props <PROPERTIES>")]
-    [Description("The properties to match (CSV name=value)")]
+    [Description("The properties to match (comma-separated name=value)")]
     public string? Properties { get; set; }
 
-    public ItemListSettings()
+    public override ValidationResult Validate()
     {
-        PageNumber = 1;
-        PageSize = 20;
+        if (PageNumber < 1)
+            return ValidationResult.Error("Page number must be at least 1");
+        if (PageSize is < 1 or > 100)
+            return ValidationResult.Error("Page size must be between 1 and 100");
+        if (MinSize < 0 || MaxSize < 0)
+            return ValidationResult.Error("Sizes cannot be negative");
+        return base.Validate();
     }
 }

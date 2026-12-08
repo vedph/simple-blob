@@ -1,10 +1,11 @@
+using Fusi.Api.Auth.Controllers;
 using Fusi.Api.Auth.Models;
 using Fusi.Api.Auth.Services;
 using MessagingApi;
-using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -14,22 +15,22 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Logging;
-using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi;
+using Npgsql;
 using Scalar.AspNetCore;
 using Serilog;
 using Serilog.Events;
+using Serilog.Exceptions;
+using Serilog.Formatting.Compact;
 using SimpleBlob.Core;
 using SimpleBlob.PgSql;
-using SimpleBlobApi.Controllers;
 using SimpleBlobApi.Services;
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
-using System.Text;
-using System.Text.Json;
+using System.Net;
 using System.Threading.RateLimiting;
 using System.Threading.Tasks;
 
@@ -40,506 +41,474 @@ namespace SimpleBlobApi;
 /// </summary>
 public static class Program
 {
-    // startup log file name, Serilog is configured later via appsettings.json
-    private const string STARTUP_LOG_NAME = "startup.log";
+    private const string CORS_POLICY = "CorsPolicy";
+    private const long DEFAULT_MAX_BODY_SIZE = 100 * 1024 * 1024;
+
+    // the default JWT key and stock user password in the public repository:
+    // they must never be used in production
+    private const string DEV_STOCK_PASSWORD = "P4ss-W0rd!";
+
+    private static readonly string[] _secretKeyParts =
+        ["KEY", "PASSWORD", "PASS", "PWD", "SECRET", "TOKEN",
+         "CONNECTIONSTRING"];
 
     #region Environment
     /// <summary>
-    /// Dumps the environment variables in the log.
+    /// Determines whether the environment variable with the specified name
+    /// may hold a secret.
     /// </summary>
-    public static void DumpEnvironmentVars()
+    /// <param name="name">The variable name.</param>
+    /// <returns>True if secret.</returns>
+    internal static bool IsSecretVariable(string name) =>
+        _secretKeyParts.Any(p => name.Contains(p,
+            StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Dumps the environment variables in the log, masking those which may
+    /// hold secrets. This helps checking the configuration in Docker.
+    /// </summary>
+    private static void DumpEnvironmentVars()
     {
-        Log.Information("ENVIRONMENT VARIABLES:");
         IDictionary dct = Environment.GetEnvironmentVariables();
-        List<string> keys = [];
-        var enumerator = dct.GetEnumerator();
-        while (enumerator.MoveNext())
+        foreach (string key in dct.Keys.Cast<object>()
+            .Select(k => k.ToString()!).Order(StringComparer.Ordinal))
         {
-            keys.Add(((DictionaryEntry)enumerator.Current).Key.ToString()!);
+            Log.Information("ENV {Key} = {Value}", key,
+                IsSecretVariable(key) ? "***" : dct[key]);
         }
-
-        foreach (string key in keys.Order())
-            Log.Information("{Key} = {Value}", key, dct[key]);
-    }
-    #endregion
-
-    #region Configuration
-    private static void ConfigureOptionsServices(IServiceCollection services,
-        IConfiguration config)
-    {
-        // configuration sections
-        // https://andrewlock.net/adding-validation-to-strongly-typed-configuration-objects-in-asp-net-core/
-        services.Configure<MessagingOptions>(config.GetSection("Messaging"));
-        services.Configure<DotNetMailerOptions>(config.GetSection("Mailer"));
-
-        // explicitly register the settings object by delegating to the IOptions object
-        services.AddSingleton(resolver =>
-            resolver.GetRequiredService<IOptions<MessagingOptions>>().Value);
-        services.AddSingleton(resolver =>
-            resolver.GetRequiredService<IOptions<DotNetMailerOptions>>().Value);
-    }
-    #endregion
-
-    #region CORS
-    private static void ConfigureCorsServices(IServiceCollection services,
-        IConfiguration config)
-    {
-        string[] origins = ["http://localhost:4200"];
-
-        IConfigurationSection section = config.GetSection("AllowedOrigins");
-        if (section.Exists())
-        {
-            origins = section.AsEnumerable()
-                .Where(p => !string.IsNullOrEmpty(p.Value))
-                .Select(p => p.Value).ToArray()!;
-        }
-
-        services.AddCors(o => o.AddPolicy("CorsPolicy", builder =>
-        {
-            builder.AllowAnyMethod()
-                .AllowAnyHeader()
-                // https://github.com/aspnet/SignalR/issues/2110 for AllowCredentials
-                .AllowCredentials()
-                .WithOrigins(origins);
-        }));
-    }
-    #endregion
-
-    #region Rate limiter
-    private static async Task NotifyLimitExceededToRecipients(IConfiguration config,
-        IHostEnvironment hostEnvironment)
-    {
-        // mailer must be enabled
-        if (!config.GetValue<bool>("Mailer:IsEnabled"))
-        {
-            Log.Information("Mailer not enabled");
-            return;
-        }
-
-        // recipients must be set
-        IConfigurationSection recSection = config.GetSection("Mailer:Recipients");
-        if (!recSection.Exists()) return;
-        string[] recipients = recSection.AsEnumerable()
-            .Where(p => !string.IsNullOrEmpty(p.Value))
-            .Select(p => p.Value!).ToArray();
-        if (recipients.Length == 0)
-        {
-            Log.Information("No recipients for limit notification");
-            return;
-        }
-
-        // build message
-        MessagingOptions msgOptions = new();
-        config.GetSection("Messaging").Bind(msgOptions);
-        FileMessageBuilderService messageBuilder = new(
-            msgOptions,
-            hostEnvironment);
-
-        Message? message = messageBuilder.BuildMessage("rate-limit-exceeded",
-            new Dictionary<string, string>()
-            {
-                ["EventTime"] = DateTime.UtcNow.ToString()
-            });
-        if (message == null)
-        {
-            Log.Warning("Unable to build limit notification message");
-            return;
-        }
-
-        // send message to all the recipients
-        DotNetMailerOptions mailerOptions = new();
-        config.GetSection("Mailer").Bind(mailerOptions);
-        DotNetMailerService mailer = new(mailerOptions);
-
-        foreach (string recipient in recipients)
-        {
-            Log.Logger.Information("Sending rate email message");
-            await mailer.SendEmailAsync(
-                recipient,
-                "Test Recipient",
-                message);
-            Log.Logger.Information("Email message sent");
-        }
-    }
-
-    private static void ConfigureRateLimiterService(IServiceCollection services,
-        IConfiguration config, IHostEnvironment hostEnvironment)
-    {
-        // nope if Disabled
-        IConfigurationSection limit = config.GetSection("RateLimit");
-        if (limit.GetValue("IsDisabled", false))
-        {
-            Log.Information("Rate limiter is disabled");
-            return;
-        }
-
-        // PermitLimit (10)
-        int permit = limit.GetValue("PermitLimit", 10);
-        if (permit < 1) permit = 10;
-
-        // QueueLimit (0)
-        int queue = limit.GetValue("QueueLimit", 0);
-
-        // TimeWindow (00:01:00 = HH:MM:SS)
-        string? windowText = limit.GetValue<string>("TimeWindow");
-        TimeSpan window;
-        if (!string.IsNullOrEmpty(windowText))
-        {
-            if (!TimeSpan.TryParse(windowText, CultureInfo.InvariantCulture, out window))
-                window = TimeSpan.FromMinutes(1);
-        }
-        else
-        {
-            window = TimeSpan.FromMinutes(1);
-        }
-
-        Log.Information("Configuring rate limiter: " +
-            "limit={PermitLimit}, queue={QueueLimit}, window={Window}",
-            permit, queue, window);
-
-        // https://blog.maartenballiauw.be/post/2022/09/26/aspnet-core-rate-limiting-middleware.html
-        // default = 10 requests per minute, per authenticated username,
-        // or hostname if not authenticated.
-        services.AddRateLimiter(options =>
-        {
-            options.GlobalLimiter = PartitionedRateLimiter
-                .Create<HttpContext, string>(httpContext =>
-                {
-                    string key = httpContext.User.Identity?.Name
-                        ?? httpContext.Connection.RemoteIpAddress?.ToString()
-                        ?? "unknown";
-                    Log.Information("Rate limit key: {Key}", key);
-
-                    return RateLimitPartition.GetFixedWindowLimiter(
-                        partitionKey: key,
-                        factory: partition => new FixedWindowRateLimiterOptions
-                        {
-                            AutoReplenishment = true,
-                            PermitLimit = permit,
-                            QueueLimit = queue,
-                            Window = window
-                        });
-                });
-
-            options.OnRejected = async (context, token) =>
-            {
-                Log.Warning("Rate limit exceeded");
-
-                // 429 too many requests
-                context.HttpContext.Response.StatusCode = 429;
-
-                // send
-                await NotifyLimitExceededToRecipients(config, hostEnvironment);
-
-                // ret JSON with error
-                if (context.Lease.TryGetMetadata(MetadataName.RetryAfter,
-                    out var retryAfter))
-                {
-                    await context.HttpContext.Response.WriteAsync("{\"error\": " +
-                        "\"Too many requests. Please try again after " +
-                        $"{retryAfter.TotalMinutes} minute(s).\"" +
-                        "}", cancellationToken: token);
-                }
-                else
-                {
-                    await context.HttpContext.Response.WriteAsync(
-                        "{\"error\": " +
-                        "\"Too many requests. Please try again later.\"" +
-                        "}", cancellationToken: token);
-                }
-            };
-        });
-    }
-    #endregion
-
-    #region Auth
-    private static void ConfigureAuthServices(IServiceCollection services,
-        IConfiguration config)
-    {
-        string csTemplate = config.GetConnectionString("Auth")!;
-        string dbName = config.GetValue<string>("DatabaseNames:Auth")!;
-        string cs = string.Format(CultureInfo.InvariantCulture, csTemplate, dbName);
-        services.AddDbContext<ApplicationDbContext>(
-            options => options.UseNpgsql(cs));
-
-        services.AddIdentity<NamedUser, IdentityRole>()
-            .AddEntityFrameworkStores<ApplicationDbContext>()
-            .AddDefaultTokenProviders();
-
-        // authentication service
-        services
-            .AddAuthentication(options =>
-            {
-                options.DefaultAuthenticateScheme =
-                    JwtBearerDefaults.AuthenticationScheme;
-                options.DefaultChallengeScheme =
-                    JwtBearerDefaults.AuthenticationScheme;
-                options.DefaultScheme =
-                    JwtBearerDefaults.AuthenticationScheme;
-            })
-        .AddJwtBearer(options =>
-        {
-            // NOTE: remember to set the values in configuration:
-            // Jwt:SecureKey, Jwt:Audience, Jwt:Issuer
-            IConfigurationSection jwtSection = config.GetSection("Jwt");
-            string? key = jwtSection["SecureKey"];
-            if (string.IsNullOrEmpty(key))
-                throw new InvalidOperationException("Required JWT SecureKey not found");
-
-            options.SaveToken = true;
-            options.RequireHttpsMetadata = false;
-            options.TokenValidationParameters = new TokenValidationParameters()
-            {
-                ValidateIssuer = true,
-                ValidateAudience = true,
-                ValidAudience = jwtSection["Audience"],
-                ValidIssuer = jwtSection["Issuer"],
-                IssuerSigningKey = new SymmetricSecurityKey(
-                    Encoding.UTF8.GetBytes(key))
-            };
-
-            // support refresh
-            // https://stackoverflow.com/questions/55150099/jwt-token-expiration-time-failing-net-core
-            options.Events = new JwtBearerEvents
-            {
-                OnAuthenticationFailed = context =>
-                {
-                    if (context.Exception.GetType() ==
-                            typeof(SecurityTokenExpiredException))
-                    {
-                        context.Response.Headers.Append("Token-Expired", "true");
-                    }
-                    return Task.CompletedTask;
-                }
-            };
-        });
-#if DEBUG
-        // use to show more information when troubleshooting JWT issues
-        IdentityModelEventSource.ShowPII = true;
-#endif
-    }
-    #endregion
-
-    #region Messaging
-    private static void ConfigureMessagingServices(IServiceCollection services)
-    {
-        // you can use another mailer service here. In this case,
-        // also change the types in ConfigureOptionsServices.
-        services.AddScoped<IMailerService, DotNetMailerService>();
-        services.AddScoped<IMessageBuilderService,
-            FileMessageBuilderService>();
     }
     #endregion
 
     #region Logging
-    private static bool IsAuditEnabledFor(IConfiguration config, string key)
+    private static void ConfigureLogging(WebApplicationBuilder builder)
     {
-        bool? value = config.GetValue<bool?>($"Auditing:{key}");
-        return value != null && value != false;
-    }
+        IConfiguration config = builder.Configuration;
 
-    private static void ConfigureLogging(IServiceCollection services)
-    {
-        services.AddSingleton(sp =>
+        builder.Services.AddSerilog((services, lc) =>
         {
-            ILoggerFactory factory = sp.GetRequiredService<ILoggerFactory>();
-            return factory.CreateLogger("Logger");
-        });
-    }
+            // minimum levels and overrides from the Serilog section
+            lc.ReadFrom.Configuration(config)
+              .ReadFrom.Services(services)
+              .Enrich.FromLogContext()
+              .Enrich.WithExceptionDetails()
+              .Enrich.WithProperty("Application", "SimpleBlobApi")
+              // default for events logged via the static Log class
+              // (added only when absent, so ILogger<T> categories win)
+              .Enrich.WithProperty("SourceContext", "SimpleBlobApi");
 
-    private static void ConfigureLogger(WebApplicationBuilder builder)
-    {
-        builder.Host.UseSerilog((hostingContext, loggerConfiguration) =>
-        {
-            // https://github.com/serilog/serilog-settings-configuration
-            loggerConfiguration.ReadFrom.Configuration(
-                hostingContext.Configuration);
-
-            if (IsAuditEnabledFor(hostingContext.Configuration, "File"))
+            if (config.GetValue("Auditing:Console", true))
             {
-                Console.WriteLine("Logging to file enabled");
-                loggerConfiguration.WriteTo.File("blob.log",
-                    rollingInterval: RollingInterval.Day);
+                // JSON is best when logs are collected by aggregators
+                if (string.Equals(config["Auditing:ConsoleFormat"], "json",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    lc.WriteTo.Console(new RenderedCompactJsonFormatter());
+                }
+                else
+                {
+                    lc.WriteTo.Console(outputTemplate:
+                        "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} {Level:u3}] " +
+                        "{SourceContext}: {Message:lj}{NewLine}{Exception}",
+                        formatProvider: CultureInfo.InvariantCulture);
+                }
             }
 
-            if (IsAuditEnabledFor(hostingContext.Configuration, "Console"))
+            if (config.GetValue<bool>("Auditing:File"))
             {
-                Console.WriteLine("Logging to console enabled");
-                loggerConfiguration.WriteTo.Console();
+                lc.WriteTo.File(
+                    new CompactJsonFormatter(),
+                    config["Auditing:FilePath"] ?? "logs/blob-.log",
+                    rollingInterval: RollingInterval.Day,
+                    retainedFileCountLimit:
+                        config.GetValue("Auditing:RetainedFileCount", 31));
             }
         });
     }
     #endregion
 
-    private static void ConfigureAppServices(IServiceCollection services,
+    #region Services
+    private static string[] GetAllowedOrigins(IConfiguration config)
+    {
+        // origins never end with a slash: an origin like
+        // https://www.site.com/ would never match
+        string[]? origins = config.GetSection("AllowedOrigins")
+            .Get<string[]>()?
+            .Where(o => !string.IsNullOrWhiteSpace(o))
+            .Select(o => o.Trim().TrimEnd('/'))
+            .ToArray();
+        return origins?.Length > 0 ? origins : ["http://localhost:4200"];
+    }
+
+    private static void ConfigureCorsServices(IServiceCollection services,
         IConfiguration config)
     {
-        // BLOB services
-        services.AddScoped<ISimpleBlobStore>(_ =>
+        string[] origins = GetAllowedOrigins(config);
+        Log.Information("CORS allowed origins: {Origins}", origins);
+
+        services.AddCors(o => o.AddPolicy(CORS_POLICY, builder =>
         {
-            string cs = string.Format(
-                config.GetConnectionString("Default"),
-                config.GetValue<string>("DatabaseNames:Data"));
-            Console.WriteLine("BLOB store connection string: {0}", cs);
-            return new PgSqlSimpleBlobStore(cs);
+            builder.AllowAnyMethod()
+                .AllowAnyHeader()
+                .AllowCredentials()
+                .WithOrigins(origins)
+                // let browser clients detect expired tokens
+                .WithExposedHeaders("Token-Expired");
+        }));
+    }
+
+    private static bool ConfigureRateLimiterServices(
+        IServiceCollection services, IConfiguration config)
+    {
+        IConfigurationSection limit = config.GetSection("RateLimit");
+        if (limit.GetValue("IsDisabled", false))
+        {
+            Log.Information("Rate limiter disabled");
+            return false;
+        }
+
+        int permit = limit.GetValue("PermitLimit", 10);
+        if (permit < 1) permit = 10;
+        int queue = Math.Max(0, limit.GetValue("QueueLimit", 0));
+        TimeSpan window = limit.GetValue("TimeWindow", TimeSpan.FromMinutes(1));
+        if (window <= TimeSpan.Zero) window = TimeSpan.FromMinutes(1);
+
+        Log.Information("Rate limiter: {PermitLimit} requests per {Window} " +
+            "per user (or IP address), queue {QueueLimit}",
+            permit, window, queue);
+
+        services.AddSingleton<RateLimitNotifier>();
+        services.AddRateLimiter(options =>
+        {
+            // partition per authenticated user name, or IP address
+            options.GlobalLimiter = PartitionedRateLimiter
+                .Create<HttpContext, string>(httpContext =>
+                {
+                    string key = httpContext.User.Identity?.IsAuthenticated == true
+                        ? "user:" + httpContext.User.Identity.Name
+                        : "ip:" + (httpContext.Connection.RemoteIpAddress?
+                            .ToString() ?? "unknown");
+
+                    return RateLimitPartition.GetFixedWindowLimiter(key,
+                        _ => new FixedWindowRateLimiterOptions
+                        {
+                            AutoReplenishment = true,
+                            PermitLimit = permit,
+                            QueueLimit = queue,
+                            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                            Window = window
+                        });
+                });
+
+            options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            options.OnRejected = async (context, token) =>
+            {
+                HttpContext http = context.HttpContext;
+                string client = http.User.Identity?.Name
+                    ?? http.Connection.RemoteIpAddress?.ToString()
+                    ?? "unknown";
+                Log.Warning("Rate limit exceeded by {Client} on {Method} {Path}",
+                    client, http.Request.Method, http.Request.Path);
+
+                http.RequestServices.GetRequiredService<RateLimitNotifier>()
+                    .Notify(client);
+
+                string detail = "Too many requests. Please try again later.";
+                if (context.Lease.TryGetMetadata(MetadataName.RetryAfter,
+                    out TimeSpan retryAfter))
+                {
+                    http.Response.Headers.RetryAfter =
+                        ((int)Math.Ceiling(retryAfter.TotalSeconds))
+                        .ToString(CultureInfo.InvariantCulture);
+                    detail = "Too many requests. Please try again after " +
+                        $"{Math.Ceiling(retryAfter.TotalSeconds)} second(s).";
+                }
+
+                await Results.Problem(detail: detail,
+                    statusCode: StatusCodes.Status429TooManyRequests)
+                    .ExecuteAsync(http);
+            };
+        });
+        return true;
+    }
+
+    private static string GetConnectionString(IConfiguration config,
+        string name, string dbNameKey)
+    {
+        string template = config.GetConnectionString(name)
+            ?? throw new InvalidOperationException(
+                $"Missing connection string: {name}");
+        string dbName = config.GetValue<string>(dbNameKey)
+            ?? throw new InvalidOperationException(
+                $"Missing configuration: {dbNameKey}");
+        return string.Format(CultureInfo.InvariantCulture, template, dbName);
+    }
+
+    private static void ConfigureAuthServices(IServiceCollection services,
+        IConfiguration config)
+    {
+        services.AddDbContext<ApplicationDbContext>(options =>
+            options.UseNpgsql(GetConnectionString(config, "Auth",
+                "DatabaseNames:Auth")));
+
+        services.AddIdentity<NamedUser, IdentityRole>(options =>
+            {
+                // failed logins count towards lockout (via the auth controller)
+                options.Lockout.MaxFailedAccessAttempts =
+                    config.GetValue("Lockout:MaxFailedAccessAttempts", 5);
+                options.Lockout.DefaultLockoutTimeSpan =
+                    config.GetValue("Lockout:TimeSpan", TimeSpan.FromMinutes(5));
+                options.Lockout.AllowedForNewUsers = true;
+            })
+            .AddEntityFrameworkStores<ApplicationDbContext>()
+            .AddDefaultTokenProviders();
+
+        // JWT bearer authentication with the same options used to issue
+        // tokens (Jwt section): this fails at startup when the key is missing
+        // or too short
+        services.AddJwtBearerAuthentication(config);
+#if DEBUG
+        // show more information when troubleshooting JWT issues
+        IdentityModelEventSource.ShowPII = true;
+#endif
+        services.AddScoped<IUserRepository<NamedUser>,
+            UserRepository<NamedUser, IdentityRole>>();
+    }
+
+    private static void ConfigureMessagingServices(IServiceCollection services,
+        IConfiguration config)
+    {
+        services.Configure<MessagingOptions>(config.GetSection("Messaging"));
+        services.Configure<DotNetMailerOptions>(config.GetSection("Mailer"));
+        services.AddSingleton(sp =>
+            sp.GetRequiredService<IOptions<MessagingOptions>>().Value);
+        services.AddSingleton(sp =>
+            sp.GetRequiredService<IOptions<DotNetMailerOptions>>().Value);
+
+        services.AddScoped<IMailerService, DotNetMailerService>();
+        services.AddScoped<IMessageBuilderService, FileMessageBuilderService>();
+    }
+
+    private static void ConfigureBlobServices(IServiceCollection services,
+        IConfiguration config)
+    {
+        string cs = GetConnectionString(config, "Default",
+            "DatabaseNames:Data");
+
+        // the data source pools connections and is shared by the store,
+        // which is thread-safe; both are disposed by the container
+        services.AddSingleton(sp => new NpgsqlDataSourceBuilder(cs)
+            .UseLoggerFactory(sp.GetRequiredService<ILoggerFactory>())
+            .Build());
+        services.AddSingleton<ISimpleBlobStore>(sp =>
+            new PgSqlSimpleBlobStore(sp.GetRequiredService<NpgsqlDataSource>()));
+
+        services.AddHealthChecks()
+            .AddCheck<BlobStoreHealthCheck>("blob-store", tags: ["db"]);
+    }
+
+    private static void ConfigureRequestLimits(WebApplicationBuilder builder)
+    {
+        long max = builder.Configuration.GetValue("Server:MaxRequestBodySize",
+            DEFAULT_MAX_BODY_SIZE);
+        Log.Information("Max request body size: {MaxRequestBodySize} B", max);
+
+        builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = max);
+        builder.Services.Configure<IISServerOptions>(
+            o => o.MaxRequestBodySize = max);
+        builder.Services.Configure<FormOptions>(
+            o => o.MultipartBodyLengthLimit = max);
+    }
+
+    private static void ConfigureForwardedHeaders(IServiceCollection services,
+        IConfiguration config)
+    {
+        services.Configure<ForwardedHeadersOptions>(options =>
+        {
+            options.ForwardedHeaders = ForwardedHeaders.XForwardedFor
+                | ForwardedHeaders.XForwardedProto;
+
+            // by default only loopback proxies are trusted: add the
+            // reverse proxies in front of this service (e.g. in Docker)
+            foreach (string proxy in config
+                .GetSection("Server:ForwardedHeaders:KnownProxies")
+                .Get<string[]>() ?? [])
+            {
+                options.KnownProxies.Add(IPAddress.Parse(proxy));
+            }
+            foreach (string network in config
+                .GetSection("Server:ForwardedHeaders:KnownNetworks")
+                .Get<string[]>() ?? [])
+            {
+                options.KnownIPNetworks.Add(System.Net.IPNetwork.Parse(network));
+            }
         });
     }
 
-    private static void ConfigureServices(IServiceCollection services,
-        IConfiguration config, IHostEnvironment hostEnvironment)
+    private static void ConfigureOpenApi(IServiceCollection services)
     {
-        // configuration
-        services.AddSingleton(_ => config);
-        ConfigureOptionsServices(services, config);
-
-        // security
-        ConfigureCorsServices(services, config);
-        ConfigureRateLimiterService(services, config, hostEnvironment);
-        ConfigureAuthServices(services, config);
-
-        // proxy
-        services.AddHttpClient();
-        services.AddResponseCaching();
-
-        // API controllers
-        services.AddControllers();
-        // camel-case JSON in response
-        services.AddMvc()
-            // https://docs.microsoft.com/en-us/aspnet/core/migration/22-to-30?view=aspnetcore-2.2&tabs=visual-studio#jsonnet-support
-            .AddJsonOptions(options =>
+        services.AddOpenApi(options =>
+        {
+            options.AddDocumentTransformer((document, _, _) =>
             {
-                options.JsonSerializerOptions.PropertyNamingPolicy =
-                    JsonNamingPolicy.CamelCase;
+                document.Info.Title = "SimpleBLOB API";
+                document.Components ??= new OpenApiComponents();
+                document.Components.SecuritySchemes ??=
+                    new Dictionary<string, IOpenApiSecurityScheme>();
+                document.Components.SecuritySchemes["Bearer"] =
+                    new OpenApiSecurityScheme
+                    {
+                        Type = SecuritySchemeType.Http,
+                        Scheme = "bearer",
+                        BearerFormat = "JWT",
+                        Description = "JWT from api/auth/login"
+                    };
+                return Task.CompletedTask;
             });
-
-        // framework services
-        // IMemoryCache: https://docs.microsoft.com/en-us/aspnet/core/performance/caching/memory
-        services.AddMemoryCache();
-
-        // user repository service
-        services.AddScoped<IUserRepository<NamedUser>,
-            UserRepository<NamedUser, IdentityRole>>();
-
-        // messaging
-        ConfigureMessagingServices(services);
-
-        // logging
-        ConfigureLogging(services);
-
-        // app
-        ConfigureAppServices(services, config);
+        });
     }
+
+    private static void ConfigureServices(WebApplicationBuilder builder,
+        out bool rateLimiting)
+    {
+        IServiceCollection services = builder.Services;
+        IConfiguration config = builder.Configuration;
+
+        ConfigureRequestLimits(builder);
+        ConfigureForwardedHeaders(services, config);
+        ConfigureCorsServices(services, config);
+        rateLimiting = ConfigureRateLimiterServices(services, config);
+        ConfigureAuthServices(services, config);
+        ConfigureMessagingServices(services, config);
+        ConfigureBlobServices(services, config);
+
+        services.AddControllers();
+        services.AddProblemDetails();
+        services.AddMemoryCache();
+        ConfigureOpenApi(services);
+
+        // non-generic logger, used by some library components
+        services.AddSingleton(sp => sp.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("Logger"));
+    }
+
+    private static void WarnAboutUnsafeSettings(WebApplication app)
+    {
+        if (app.Environment.IsDevelopment()) return;
+
+        IConfiguration config = app.Configuration;
+        if (config.GetSection("StockUsers").GetChildren()
+            .Any(u => u["Password"] == DEV_STOCK_PASSWORD))
+        {
+            Log.Warning("SECURITY: a stock user has the default password " +
+                "published in the repository: set a different one " +
+                "(e.g. env STOCKUSERS__0__PASSWORD)");
+        }
+    }
+    #endregion
+
+    #region Pipeline
+    private static void ConfigurePipeline(WebApplication app,
+        bool rateLimiting)
+    {
+        IConfiguration config = app.Configuration;
+
+        app.UseForwardedHeaders();
+
+        // one structured log entry for each request
+        app.UseSerilogRequestLogging(options =>
+        {
+            options.MessageTemplate = "HTTP {RequestMethod} {RequestPath} " +
+                "by {UserName} from {ClientIp} responded {StatusCode} " +
+                "in {Elapsed:0.0} ms";
+            options.EnrichDiagnosticContext = (diag, http) =>
+            {
+                diag.Set("UserName", http.User.Identity?.Name ?? "-");
+                diag.Set("ClientIp",
+                    http.Connection.RemoteIpAddress?.ToString() ?? "-");
+                diag.Set("UserAgent", http.Request.Headers.UserAgent.ToString());
+                diag.Set("RequestContentLength", http.Request.ContentLength);
+            };
+            options.GetLevel = (http, _, ex) =>
+                ex != null || http.Response.StatusCode >= 500
+                    ? LogEventLevel.Error
+                    : http.Request.Path.StartsWithSegments("/healthz")
+                        ? LogEventLevel.Verbose
+                        : LogEventLevel.Information;
+        });
+
+        if (app.Environment.IsDevelopment())
+        {
+            app.UseDeveloperExceptionPage();
+        }
+        else
+        {
+            // unhandled exceptions become problem details (500)
+            app.UseExceptionHandler();
+            if (config.GetValue<bool>("Server:UseHSTS")) app.UseHsts();
+        }
+
+        if (config.GetValue<bool>("Server:UseHttpsRedirection"))
+            app.UseHttpsRedirection();
+
+        app.UseCors(CORS_POLICY);
+        app.UseAuthentication();
+        // after authentication, so that requests are partitioned by user
+        if (rateLimiting) app.UseRateLimiter();
+        app.UseAuthorization();
+
+        app.MapControllers();
+        app.MapHealthChecks("/healthz").DisableRateLimiting();
+        app.MapOpenApi();
+        app.MapScalarApiReference(options =>
+        {
+            options.WithTitle("SimpleBLOB API")
+                   .AddPreferredSecuritySchemes("Bearer");
+        });
+    }
+    #endregion
 
     /// <summary>
     /// Entry point.
     /// </summary>
     /// <param name="args">The arguments.</param>
+    /// <returns>0 on success, 1 on fatal error.</returns>
     public static async Task<int> Main(string[] args)
     {
-        // early startup logging to ensure we catch any exceptions
+        // bootstrap logger, replaced by the configured one once built
         Log.Logger = new LoggerConfiguration()
-            .MinimumLevel.Debug()
-            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .MinimumLevel.Information()
             .Enrich.FromLogContext()
-            .WriteTo.Console()
-#if DEBUG
-            .WriteTo.File(STARTUP_LOG_NAME, rollingInterval: RollingInterval.Day)
-#endif
-            .CreateLogger();
+            .WriteTo.Console(formatProvider: CultureInfo.InvariantCulture)
+            .CreateBootstrapLogger();
 
         try
         {
-            Log.Information("Starting SimpleBLOB API host");
-            DumpEnvironmentVars();
-
             WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
-            ConfigureLogger(builder);
+            Log.Information("Starting SimpleBLOB API {Version} " +
+                "({Environment})",
+                typeof(Program).Assembly.GetName().Version,
+                builder.Environment.EnvironmentName);
+            if (builder.Configuration.GetValue<bool>("DumpEnvironment"))
+                DumpEnvironmentVars();
 
-            IConfiguration config = new ConfigurationService(builder.Environment)
-                .Configuration;
-
-            ConfigureServices(builder.Services, config, builder.Environment);
-
-            builder.Services.AddOpenApi();
-
-            // controllers from Cadmus.Api.Controllers
-            builder.Services.AddControllers()
-                .AddApplicationPart(typeof(ItemController).Assembly)
-                .AddControllersAsServices();
+            ConfigureLogging(builder);
+            ConfigureServices(builder, out bool rateLimiting);
 
             WebApplication app = builder.Build();
+            WarnAboutUnsafeSettings(app);
 
-            // forward headers for use with an eventual reverse proxy
-            app.UseForwardedHeaders(new ForwardedHeadersOptions
-            {
-                ForwardedHeaders = ForwardedHeaders.XForwardedFor
-                    | ForwardedHeaders.XForwardedProto
-            });
+            // create databases and seed accounts
+            await app.SeedAsync(app.Lifetime.ApplicationStopping);
 
-            // development or production
-            if (builder.Environment.IsDevelopment())
-            {
-                app.UseDeveloperExceptionPage();
-            }
-            else
-            {
-                // https://docs.microsoft.com/en-us/aspnet/core/security/enforcing-ssl?view=aspnetcore-5.0&tabs=visual-studio
-                app.UseExceptionHandler("/Error");
-                if (config.GetValue<bool>("Server:UseHSTS"))
-                {
-                    Console.WriteLine("HSTS: yes");
-                    app.UseHsts();
-                }
-                else
-                {
-                    Console.WriteLine("HSTS: no");
-                }
-            }
+            ConfigurePipeline(app, rateLimiting);
 
-            // HTTPS redirection
-            if (config.GetValue<bool>("Server:UseHttpsRedirection"))
-            {
-                Console.WriteLine("HttpsRedirection: yes");
-                app.UseHttpsRedirection();
-            }
-            else
-            {
-                Console.WriteLine("HttpsRedirection: no");
-            }
-
-            // CORS
-            app.UseCors("CorsPolicy");
-            // rate limiter
-            if (!config.GetValue<bool>("RateLimit:IsDisabled"))
-                app.UseRateLimiter();
-            // authentication
-            app.UseAuthentication();
-            app.UseAuthorization();
-            // proxy
-            app.UseResponseCaching();
-
-            // seed auth database (via Services/HostAuthSeedExtensions)
-            await app.SeedAuthAsync();
-
-            // map controllers and Scalar API
-            app.MapControllers();
-            app.MapOpenApi();
-            app.MapScalarApiReference(options =>
-            {
-                options.WithTitle("SimpleBLOB API")
-                       .WithPreferredScheme("Bearer");
-            });
-
-            Log.Information("Running API");
+            Log.Information("Running SimpleBLOB API");
             await app.RunAsync();
-
             return 0;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not HostAbortedException)
         {
             Log.Fatal(ex, "SimpleBLOB API host terminated unexpectedly");
-            Debug.WriteLine(ex.ToString());
-            Console.WriteLine(ex.ToString());
             return 1;
         }
         finally

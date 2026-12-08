@@ -10,30 +10,43 @@ services:
       - 5432:5432
     networks:
       - simple-blob-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     volumes:
       # ensure you have created the var/db/pgsql folder in the host
       # https://hub.docker.com/r/postgis/postgis
       - /var/db/pgsql:/var/lib/postgresql/data
 
   simple-blob-api:
-    image: vedph2020/simple-blob-api:4.0.0
+    image: vedph2020/simple-blob-api:5.0.0
     ports:
-        - 2418:8080
+      - 2418:8080
     depends_on:
-        - simple-blob-pgsql
+      simple-blob-pgsql:
+        condition: service_healthy
     environment:
-        - ASPNETCORE_URLS=http://+:8080
-        - CONNECTIONSTRINGS__DEFAULT=User ID=postgres;Password=postgres;Host=simple-blob-pgsql;Port=5432;Database={0};
-        - CONNECTIONSTRINGS__AUTH=User ID=postgres;Password=postgres;Host=simple-blob-pgsql;Port=5432;Database={0};
-        # - ALLOWED__ORIGINS__3=http://www.something.com
-        - SEEDDELAY=30
-        - STOCKUSERS__0__PASSWORD=P4ss-W0rd!
-        - MESSAGING__APIROOTURL=https://simpleblob.azurewebsites.net/api/
-        - MESSAGING__APPROOTURL=https://fusisoft.it/apps/blob/
-        - MESSAGING__SUPPORTEMAIL=webmaster@fusisoft.net
-
+      - ASPNETCORE_URLS=http://+:8080
+      - CONNECTIONSTRINGS__DEFAULT=User ID=postgres;Password=postgres;Host=simple-blob-pgsql;Port=5432;Database={0};
+      - CONNECTIONSTRINGS__AUTH=User ID=postgres;Password=postgres;Host=simple-blob-pgsql;Port=5432;Database={0};
+      # REQUIRED: JWT signing key, at least 32 characters; replace it with
+      # your own random secret (e.g. openssl rand -base64 48)
+      - JWT__SECUREKEY=${SIMPLEBLOB_JWT_KEY:?set SIMPLEBLOB_JWT_KEY to a random secret}
+      # - ALLOWEDORIGINS__3=http://www.something.com
+      # REQUIRED: replace the default stock user password
+      - STOCKUSERS__0__PASSWORD=${SIMPLEBLOB_ADMIN_PASSWORD:?set SIMPLEBLOB_ADMIN_PASSWORD}
+      - MESSAGING__APIROOTURL=https://simpleblob.azurewebsites.net/api/
+      - MESSAGING__APPROOTURL=https://fusisoft.it/apps/blob/
+      - MESSAGING__SUPPORTEMAIL=webmaster@fusisoft.net
+      # logging: text or json console output; optional rolling file logs
+      # in /app/logs (mount a volume there to keep them)
+      - AUDITING__CONSOLEFORMAT=text
+      # - AUDITING__FILE=true
+      # - SERILOG__MINIMUMLEVEL__DEFAULT=Debug
     networks:
-        - simple-blob-network
+      - simple-blob-network
 
 networks:
   simple-blob-network:
